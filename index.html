@@ -1,0 +1,624 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>CPU Load Controller</title>
+    <style>
+        body {
+            font-family: Arial, sans-serif;
+            max-width: 800px;
+            margin: 0 auto;
+            padding: 20px;
+            font-size: 14px;
+        }
+        .controls {
+            margin-bottom: 20px;
+            padding: 15px;
+            background-color: #f5f5f5;
+            border-radius: 5px;
+        }
+        .worker-container {
+            margin-bottom: 15px;
+            padding: 15px;
+            border: 1px solid #ddd;
+            border-radius: 5px;
+            background-color: #f9f9f9;
+            font-size: 14px;
+        }
+        .worker-controls {
+            display: flex;
+            align-items: center;
+            gap: 10px;
+            margin-bottom: 10px;
+        }
+        .stats {
+            font-family: monospace;
+            margin-top: 10px;
+        }
+        button {
+            padding: 5px 10px;
+            cursor: pointer;
+        }
+        input[type="range"] {
+            width: 200px;
+        }
+        input[type="number"] {
+            width: 80px;
+        }
+        .running {
+            color: green;
+        }
+        .stopped {
+            color: red;
+        }
+        .remove-btn {
+            background-color: #ffebee;
+            color: #c62828;
+            border: 1px solid #ef9a9a;
+            margin-left: auto;
+        }
+    </style>
+</head>
+<body>
+    <h1>CPU Load Controller</h1>
+    <p>This tool spawns additional threads on this page's renderer process that can each use an arbitrary amount of CPU resources.</p>
+
+    <div class="controls">
+        <h2>Global Controls</h2>
+        <button id="add-worker">Add Worker</button>
+        <button id="start-all">Start All</button>
+        <button id="stop-all">Stop All</button>
+        <div>
+            <label for="global-target">Global Target (CPU credits):</label>
+            <input type="number" id="global-target" min="0" max="10000" step="1" value="500">
+            <input type="range" id="global-target-slider" min="0" max="1500" step="1" value="500">
+            <button id="apply-global">Apply to All</button>
+        </div>
+        <div>
+            <span style="font-weight: 800">Total CPU Usage: <span class="total-cpu-usage">0</span></span> <span style="color: #999">(+/- 10%, includes 5 CPU Credit usage from page overhead)</span>
+        </div>
+    </div>
+
+    <div class="controls">
+        <h2>Memory Allocation</h2>
+        <div>
+            <label for="memory-slider">Memory to Allocate (MB):</label>
+            <input type="number" id="memory-input" min="0" max="4096" step="1" value="0">
+            <input type="range" id="memory-slider" min="0" max="4096" step="1" value="0">
+            <button id="allocate-memory">Allocate</button>
+            <button id="free-memory">Free</button>
+        </div>
+        <div style="margin-top: 10px;">
+            <span style="font-weight: 800">Allocated Memory: <span id="allocated-memory">0</span> MB</span>
+            <span style="color: #999; margin-left: 10px">(<span id="array-count">0</span> arrays)</span><br /><br />
+            <span style="font-weight: 800">Note: browser/page overhead is approximately 370MB (not included in above figure)</span>
+        </div>
+    </div>
+
+    <div id="workers-container">
+        <!-- Worker instances will be added here -->
+    </div>
+
+    <script>
+        // 42,000,000 iterations/sec is about 1250 CPU Credits
+
+        // Blob URL for the worker script
+        const workerScript = `
+            let iterationsPerLoop = 1000000;
+            let iterationCount = 0;
+            let doWorkTimeout = null;
+            let workInterval = 100; // Max 100ms, min 0ms
+
+            // Enhanced workHistory to store more detailed information
+            let workHistory = [];
+            const historyLimit = 10;
+            let lastAdjustmentTime = 0;
+            let dampingFactor = 0.3; // Controls how aggressively we adjust (lower = more dampening)
+            let previousError = 0; // For derivative component
+
+            function doWork() {
+                let dummy = 2;
+                for (let i = 0; i < iterationsPerLoop; i++) {
+                    dummy = Math.sqrt(dummy) * 2 + Math.random();
+                }
+                iterationCount += iterationsPerLoop;
+                doWorkTimeout = setTimeout(doWork, workInterval);
+            }
+
+            function checkWork() {
+                let now = Date.now();
+
+                if (workHistory.length > historyLimit - 1) {
+                    workHistory = workHistory.slice(1);
+                }
+                workHistory.push({
+                    timestamp: now,
+                    iterations: iterationCount,
+                    loopSize: iterationsPerLoop
+                });
+
+                // Only adjust if we have enough history
+                if (workHistory.length >= 3) {
+                    // Use PID-inspired control to smooth the adjustment
+                    const currentIterationsPerSecond = calculateCurrentRate();
+
+                    if (iterationsPerSecondTarget > 0 && currentIterationsPerSecond > 0) {
+                        // Calculate error (how far we are from target)
+                        const error = iterationsPerSecondTarget - currentIterationsPerSecond;
+
+                        // Calculate the proportional component (P)
+                        const pComponent = error * dampingFactor;
+
+                        // Calculate the derivative component (D) to reduce oscillations
+                        const dComponent = (error - previousError) * (dampingFactor * 0.5);
+                        previousError = error;
+
+                        // Calculate overall adjustment combining P and D components
+                        const adjustment = pComponent + dComponent;
+
+                        // Apply adjustment using our strategy:
+                        // 1. If currentRate < targetRate, we need to speed up
+                        //    - First try to decrease workInterval down to 0ms
+                        //    - If workInterval is already 0ms, increase iterationsPerLoop
+                        // 2. If currentRate > targetRate, we need to slow down
+                        //    - First try to increase workInterval up to 100ms
+                        //    - If workInterval is already 100ms, decrease iterationsPerLoop
+
+                        if (error > 0) { // Need to speed up
+                            if (iterationsPerLoop < 1000000) {
+                                // workInterval is already 0, increase iterations
+                                const percentAdjustment = Math.min(1.2, 1 + adjustment / currentIterationsPerSecond);
+                                iterationsPerLoop = Math.min(1000000, Math.round(iterationsPerLoop * percentAdjustment));
+                            } else {
+                                // Reduce workInterval, but don't go below 0
+                                workInterval = Math.max(0, workInterval - Math.abs(adjustment) * 0.000005);
+                            }
+                        } else { // Need to slow down
+                            if (workInterval < 100) {
+                                // Increase workInterval, but don't go above 100
+                                workInterval = Math.min(100, workInterval + Math.abs(adjustment) * 0.000005);
+                            } else {
+                                // workInterval is already 100, decrease iterations
+                                const percentAdjustment = Math.max(0.8, 1 + adjustment / currentIterationsPerSecond);
+                                iterationsPerLoop = Math.max(1000, Math.round(iterationsPerLoop * percentAdjustment));
+                            }
+                        }
+
+                        // Track when we made this adjustment
+                        lastAdjustmentTime = now;
+
+                        // Add the adjustment to history for monitoring
+                        workHistory[workHistory.length - 1].adjustment = adjustment;
+                        workHistory[workHistory.length - 1].workInterval = workInterval;
+                    }
+                }
+
+                // Report status back to main thread
+                postMessage({
+                    type: 'status',
+                    iterationCount,
+                    iterationsPerLoop,
+                    workInterval,
+                    currentRate: calculateCurrentRate(),
+                    targetRate: iterationsPerSecondTarget
+                });
+            }
+
+            // Calculate a stable rate using weighted moving average of recent measurements
+            function calculateCurrentRate() {
+                if (workHistory.length < 2) return 0;
+
+                // Use the oldest and newest entries for long-term trend
+                const oldest = workHistory[0];
+                const newest = workHistory[workHistory.length - 1];
+                const longTimeElapsed = newest.timestamp - oldest.timestamp;
+                const longIterationsCompleted = newest.iterations - oldest.iterations;
+
+                // Also calculate a short-term rate for responsiveness (last 3 entries)
+                const recentTimeElapsed = newest.timestamp - workHistory[Math.max(0, workHistory.length - 3)].timestamp;
+                const recentIterationsCompleted = newest.iterations - workHistory[Math.max(0, workHistory.length - 3)].iterations;
+
+                // Blend long-term stability with short-term responsiveness
+                const longTermRate = (longTimeElapsed > 0) ? (longIterationsCompleted / longTimeElapsed) * 1000 : 0;
+                const shortTermRate = (recentTimeElapsed > 0) ? (recentIterationsCompleted / recentTimeElapsed) * 1000 : 0;
+
+                // Weight more toward long-term for stability (70% long-term, 30% short-term)
+                return longTermRate * 0.7 + shortTermRate * 0.3;
+            }
+
+            let checkWorkInterval = null;
+            let iterationsPerSecondTarget = 0;
+            function start() {
+                if (!checkWorkInterval) {
+                    checkWorkInterval = setInterval(checkWork, 100);
+                }
+                doWork();
+            }
+
+            function stop() {
+                if (checkWorkInterval) {
+                    clearInterval(checkWorkInterval);
+                    checkWorkInterval = null;
+                }
+                clearTimeout(doWorkTimeout);
+            }
+
+            onmessage = (e) => {
+                let config = e.data;
+
+                if (config.running === true) {
+                    iterationsPerSecondTarget = config.iterationsPerSecondTarget;
+                    // Reset adjustment parameters when target changes
+                    if (config.hasOwnProperty('iterationsPerSecondTarget')) {
+                        previousError = 0;
+                    }
+                }
+
+                if (config.running === true && checkWorkInterval === null) {
+                    start();
+                } else if (config.running === false && checkWorkInterval !== null) {
+                    stop();
+                }
+            }
+        `;
+
+        function addThousandsSeparators(num) {
+            return num.toString().replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+        }
+
+        const workerBlob = new Blob([workerScript], { type: 'application/javascript' });
+        const workerUrl = URL.createObjectURL(workerBlob);
+
+        // Main app controller
+        class CPUController {
+            constructor() {
+                this.workers = [];
+                this.workerCounter = 0;
+                this.statsCache = {};
+                this.domUpdateInterval = null;
+                this.iterationScale = 31000; // Scale factor for UI input/slider values
+
+                // Initialize event listeners
+                document.getElementById('add-worker').addEventListener('click', () => this.addWorker());
+                document.getElementById('start-all').addEventListener('click', () => this.startAll());
+                document.getElementById('stop-all').addEventListener('click', () => this.stopAll());
+                document.getElementById('apply-global').addEventListener('click', () => this.applyGlobalTarget());
+
+                // Add event listeners for global target input and slider
+                const globalTargetInput = document.getElementById('global-target');
+                const globalTargetSlider = document.getElementById('global-target-slider');
+
+                globalTargetInput.addEventListener('input', () => {
+                    const value = parseInt(globalTargetInput.value, 10);
+                    globalTargetSlider.value = value;
+                });
+
+                globalTargetSlider.addEventListener('input', () => {
+                    const value = parseInt(globalTargetSlider.value, 10);
+                    globalTargetInput.value = value;
+                });
+
+                // Start stats update interval (once per second)
+                this.startDomUpdateInterval();
+
+                // Add initial worker
+                this.addWorker();
+            }
+
+            startDomUpdateInterval() {
+                // Clear existing interval if any
+                if (this.domUpdateInterval) {
+                    clearInterval(this.domUpdateInterval);
+                }
+
+                // Set new interval to update DOM once per second
+                this.domUpdateInterval = setInterval(() => this.updateAllWorkerStatsInDom(), 1000);
+            }
+
+            updateAllWorkerStatsInDom() {
+                // Update DOM for all workers at once
+                let totalUsage = 5;
+                this.workers.forEach(workerInfo => {
+                    const stats = this.statsCache[workerInfo.id];
+                    if (stats) {
+                        workerInfo.element.querySelector('.cpu-credit-usage').textContent = Math.round(stats.currentRate / 33600);
+                        totalUsage += stats.currentRate / 33600;
+                        workerInfo.element.querySelector('.current-rate').textContent = addThousandsSeparators(Math.round(stats.currentRate));
+                        workerInfo.element.querySelector('.loop-size').textContent = stats.iterationsPerLoop.toLocaleString();
+                        workerInfo.element.querySelector('.work-interval').textContent = stats.workInterval.toFixed(2);
+                    }
+                });
+                document.querySelector('.total-cpu-usage').textContent = Math.round(totalUsage);
+            }
+
+            addWorker() {
+                const workerId = this.workerCounter++;
+                const worker = new Worker(workerUrl);
+
+                // Create worker UI
+                const workerElement = document.createElement('div');
+                workerElement.className = 'worker-container';
+                const initialTargetValue = 500 * this.iterationScale; // 1,000,000 (10 units at scale 100,000)
+                workerElement.innerHTML = `
+                    <h3>Worker #${workerId}</h3>
+                    <div class="worker-controls">
+                        <button class="start-btn">Start</button>
+                        <button class="stop-btn">Stop</button>
+                        <label>
+                            Target: <input type="number" class="target-input" min="0" max="10000" step="1" value="500">
+                        </label>
+                        <input type="range" class="target-slider" min="0" max="1500" step="1" value="500">
+                        <button class="remove-btn">Remove</button>
+                    </div>
+                    <div class="stats">
+                        Status: <span class="status-text stopped">Stopped</span><br>
+                        CPU Credit usage (+/- 10%): <span class="cpu-credit-usage">0</span>
+                        <div style="font-size: 10px; color: #999">
+                        Current Rate: <span class="current-rate">0</span> iterations/sec<br>
+                        Target Rate: <span class="target-rate">${initialTargetValue.toLocaleString()}</span> iterations/sec<br>
+                        Loop Size: <span class="loop-size">1,000,000</span> iterations<br>
+                        Work Interval: <span class="work-interval">100.00</span> ms
+                        </div>
+                    </div>
+                `;
+
+                document.getElementById('workers-container').appendChild(workerElement);
+
+                // Store worker info
+                const workerInfo = {
+                    id: workerId,
+                    worker: worker,
+                    element: workerElement,
+                    running: false,
+                    target: 500 * this.iterationScale // 1,000,000 (10 units at scale 100,000)
+                };
+
+                this.workers.push(workerInfo);
+                this.statsCache[workerId] = {
+                    currentRate: 0,
+                    iterationsPerLoop: 1000000,
+                    workInterval: 100
+                };
+
+                // Set up event handlers
+                const startBtn = workerElement.querySelector('.start-btn');
+                const stopBtn = workerElement.querySelector('.stop-btn');
+                const targetInput = workerElement.querySelector('.target-input');
+                const targetSlider = workerElement.querySelector('.target-slider');
+                const removeBtn = workerElement.querySelector('.remove-btn');
+
+                startBtn.addEventListener('click', () => this.startWorker(workerId));
+                stopBtn.addEventListener('click', () => this.stopWorker(workerId));
+
+                // Sync slider and input
+                targetInput.addEventListener('input', () => {
+                    const value = parseInt(targetInput.value, 10);
+                    targetSlider.value = value;
+                    const scaledValue = value * this.iterationScale;
+                    this.updateWorkerTarget(workerId, scaledValue);
+                });
+
+                targetSlider.addEventListener('input', () => {
+                    const value = parseInt(targetSlider.value, 10);
+                    targetInput.value = value;
+                    const scaledValue = value * this.iterationScale;
+                    this.updateWorkerTarget(workerId, scaledValue);
+                });
+
+                removeBtn.addEventListener('click', () => this.removeWorker(workerId));
+
+                // Handle worker messages
+                worker.addEventListener('message', (e) => {
+                    if (e.data.type === 'status') {
+                        // Just store the stats in cache, don't update DOM immediately
+                        this.updateWorkerStats(workerId, e.data);
+                    }
+                });
+            }
+
+            startWorker(id) {
+                const workerInfo = this.findWorker(id);
+                if (workerInfo && !workerInfo.running) {
+                    workerInfo.running = true;
+                    workerInfo.worker.postMessage({
+                        running: true,
+                        iterationsPerSecondTarget: workerInfo.target
+                    });
+
+                    // Update running state immediately
+                    workerInfo.element.querySelector('.status-text').textContent = 'Running';
+                    workerInfo.element.querySelector('.status-text').className = 'status-text running';
+                }
+            }
+
+            stopWorker(id) {
+                const workerInfo = this.findWorker(id);
+                if (workerInfo && workerInfo.running) {
+                    workerInfo.running = false;
+                    workerInfo.worker.postMessage({
+                        running: false
+                    });
+
+                    // Update running state immediately
+                    workerInfo.element.querySelector('.status-text').textContent = 'Stopped';
+                    workerInfo.element.querySelector('.status-text').className = 'status-text stopped';
+                }
+            }
+
+            updateWorkerTarget(id, target) {
+                const workerInfo = this.findWorker(id);
+                if (workerInfo) {
+                    workerInfo.target = target;
+
+                    // Update target rate display immediately
+                    workerInfo.element.querySelector('.target-rate').textContent = target.toLocaleString();
+
+                    if (workerInfo.running) {
+                        workerInfo.worker.postMessage({
+                            running: true,
+                            iterationsPerSecondTarget: target
+                        });
+                    }
+                }
+            }
+
+            updateWorkerStats(id, stats) {
+                // Just cache the stats, don't update DOM here
+                if (this.statsCache[id]) {
+                    this.statsCache[id] = {
+                        currentRate: stats.currentRate,
+                        iterationsPerLoop: stats.iterationsPerLoop,
+                        workInterval: stats.workInterval
+                    };
+                }
+            }
+
+            removeWorker(id) {
+                const workerInfo = this.findWorker(id);
+                if (workerInfo) {
+                    // Stop the worker
+                    if (workerInfo.running) {
+                        this.stopWorker(id);
+                    }
+
+                    // Remove worker
+                    workerInfo.worker.terminate();
+                    workerInfo.element.remove();
+
+                    // Clean up the stats cache
+                    delete this.statsCache[id];
+
+                    // Remove from array
+                    const index = this.workers.findIndex(w => w.id === id);
+                    if (index !== -1) {
+                        this.workers.splice(index, 1);
+                    }
+                }
+            }
+
+            startAll() {
+                this.workers.forEach(workerInfo => {
+                    this.startWorker(workerInfo.id);
+                });
+            }
+
+            stopAll() {
+                this.workers.forEach(workerInfo => {
+                    this.stopWorker(workerInfo.id);
+                });
+            }
+
+            applyGlobalTarget() {
+                const globalTargetInput = parseInt(document.getElementById('global-target').value, 10);
+                const globalTarget = globalTargetInput * this.iterationScale;
+
+                this.workers.forEach(workerInfo => {
+                    const targetInput = workerInfo.element.querySelector('.target-input');
+                    const targetSlider = workerInfo.element.querySelector('.target-slider');
+                    targetInput.value = globalTargetInput;
+                    targetSlider.value = globalTargetInput;
+                    this.updateWorkerTarget(workerInfo.id, globalTarget);
+                });
+            }
+
+            findWorker(id) {
+                return this.workers.find(w => w.id === id);
+            }
+        }
+
+        // Memory allocation functionality
+        class MemoryAllocator {
+            constructor() {
+                this.allocatedArrays = [];
+                this.totalAllocatedMB = 0;
+
+                // Initialize event listeners
+                const memoryInput = document.getElementById('memory-input');
+                const memorySlider = document.getElementById('memory-slider');
+                const allocateBtn = document.getElementById('allocate-memory');
+                const freeBtn = document.getElementById('free-memory');
+
+                // Sync input and slider
+                memoryInput.addEventListener('input', () => {
+                    memorySlider.value = memoryInput.value;
+                });
+
+                memorySlider.addEventListener('input', () => {
+                    memoryInput.value = memorySlider.value;
+                });
+
+                // Allocate memory when button clicked
+                allocateBtn.addEventListener('click', () => {
+                    const mb = parseInt(memoryInput.value, 10);
+                    if (mb > 0) {
+                        this.allocate(mb);
+                    }
+                });
+
+                // Free all memory when button clicked
+                freeBtn.addEventListener('click', () => {
+                    this.freeAll();
+                });
+            }
+
+            allocate(megabytes) {
+                try {
+                    // Allocate memory in chunks to avoid single allocation failures
+                    // Each element is 8 bytes (64-bit float), so for 1MB we need ~131,072 elements
+                    const elementsPerMB = 131072;
+                    const totalElements = megabytes * elementsPerMB;
+
+                    // Allocate in 10MB chunks or smaller
+                    const chunkSize = Math.min(10 * elementsPerMB, totalElements);
+                    const numChunks = Math.ceil(totalElements / chunkSize);
+
+                    for (let i = 0; i < numChunks; i++) {
+                        const elements = Math.min(chunkSize, totalElements - (i * chunkSize));
+                        const arr = new Float64Array(elements);
+
+                        // Fill with random data to ensure it's actually allocated
+                        for (let j = 0; j < arr.length; j += 1000) {
+                            arr[j] = Math.random();
+                        }
+
+                        this.allocatedArrays.push(arr);
+                    }
+
+                    this.totalAllocatedMB += megabytes;
+                    this.updateDisplay();
+
+                    console.log(`Successfully allocated \${megabytes} MB of memory`);
+                } catch (e) {
+                    console.error('Failed to allocate memory:', e);
+                    alert(`Failed to allocate \${megabytes} MB. Your system may not have enough available memory.`);
+                }
+            }
+
+            freeAll() {
+                this.allocatedArrays = [];
+                this.totalAllocatedMB = 0;
+                this.updateDisplay();
+
+                // Force garbage collection if available (requires --expose-gc flag in Chrome)
+                if (window.gc) {
+                    window.gc();
+                }
+
+                console.log('Freed all allocated memory');
+            }
+
+            updateDisplay() {
+                document.getElementById('allocated-memory').textContent = this.totalAllocatedMB;
+                document.getElementById('array-count').textContent = this.allocatedArrays.length;
+            }
+        }
+
+        // Initialize the app when the page loads
+        window.addEventListener('load', () => {
+            new CPUController();
+            new MemoryAllocator();
+        });
+    </script>
+</body>
+</html>
